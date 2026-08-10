@@ -1,0 +1,376 @@
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import cv2
+import mediapipe as mp
+import numpy as np
+import torch
+import torch.nn as nn
+
+from geometry import (
+    FEATURE_CONTRACT_VERSION,
+    assert_frontal,
+    estimate_pose,
+    extract_geometry_features,
+    GeometryError,
+)
+from suggestion_serve import predict_suggestions
+
+_MODELS_DIR = Path(__file__).resolve().parent / "models"
+
+
+@dataclass(frozen=True)
+class AnalyzeError(Exception):
+    code: str
+    http_status: int = 400
+    details: str | None = None
+
+
+# A commonly-used sparse 68-point subset from MediaPipe Face Mesh (468) for
+# compatibility with models trained on 68-landmark pipelines.
+MP_468_TO_68: List[int] = [
+    162,
+    234,
+    93,
+    58,
+    172,
+    136,
+    149,
+    148,
+    152,
+    377,
+    378,
+    365,
+    397,
+    288,
+    323,
+    454,
+    389,
+    71,
+    63,
+    105,
+    66,
+    107,
+    336,
+    296,
+    334,
+    293,
+    301,
+    168,
+    197,
+    5,
+    4,
+    75,
+    97,
+    2,
+    326,
+    305,
+    33,
+    160,
+    158,
+    133,
+    153,
+    144,
+    362,
+    385,
+    387,
+    263,
+    373,
+    380,
+    61,
+    39,
+    37,
+    0,
+    267,
+    269,
+    291,
+    405,
+    314,
+    17,
+    84,
+    181,
+    78,
+    82,
+    13,
+    312,
+    308,
+    317,
+    14,
+    87,
+]
+
+
+def _mlp_beauty(in_dim: int) -> nn.Module:
+    # Matches state dict keys: 0.weight, 3.weight, 6.weight ...
+    return nn.Sequential(
+        nn.Linear(in_dim, 256),
+        nn.ReLU(),
+        nn.Dropout(p=0.2),
+        nn.Linear(256, 256),
+        nn.ReLU(),
+        nn.Dropout(p=0.2),
+        nn.Linear(256, 1),
+    )
+
+
+def _mlp_reco(in_dim: int, out_dim: int) -> nn.Module:
+    # Matches state dict keys: 0.weight, 2.weight, 4.weight ...
+    return nn.Sequential(
+        nn.Linear(in_dim, 256),
+        nn.ReLU(),
+        nn.Linear(256, 256),
+        nn.ReLU(),
+        nn.Linear(256, out_dim),
+    )
+
+
+@lru_cache(maxsize=1)
+def _load_models():
+    beauty_ckpt = torch.load(
+        _MODELS_DIR / "beauty_landmarks_best.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    reco_ckpt = torch.load(
+        _MODELS_DIR / "reco_geometry_model.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+
+    beauty_in_dim = int(beauty_ckpt["in_dim"])
+    beauty_mu = np.array(beauty_ckpt["mu"], dtype=np.float32).reshape(1, beauty_in_dim)
+    beauty_sd = np.array(beauty_ckpt["sd"], dtype=np.float32).reshape(1, beauty_in_dim)
+    beauty_model = _mlp_beauty(beauty_in_dim)
+    beauty_model.load_state_dict(beauty_ckpt["model_state"])
+    beauty_model.eval()
+    # Face frame implied by training mu (SCUT ~350px); used to canonicalize serve landmarks.
+    mu68 = beauty_mu.reshape(-1, 2)
+    beauty_ref_span = float(np.max(mu68.max(axis=0) - mu68.min(axis=0)))
+    beauty_ref_center = mu68.mean(axis=0).astype(np.float32)
+
+    reco_feat_cols: List[str] = list(reco_ckpt["feat_cols"])
+    reco_label_cols: List[str] = list(reco_ckpt["label_cols"])
+    reco_in_dim = len(reco_feat_cols)
+    reco_mu = np.array(reco_ckpt["mu"], dtype=np.float32).reshape(1, reco_in_dim)
+    reco_sd = np.array(reco_ckpt["sd"], dtype=np.float32).reshape(1, reco_in_dim)
+
+    # Output is 72 = 24 labels * 3 classes (low / ok / high)
+    reco_out_dim = int(np.array(list(reco_ckpt["state"].values())[-2]).shape[0])
+    reco_model = _mlp_reco(reco_in_dim, reco_out_dim)
+    reco_model.load_state_dict(reco_ckpt["state"])
+    reco_model.eval()
+
+    return {
+        "beauty": {
+            "model": beauty_model,
+            "mu": beauty_mu,
+            "sd": beauty_sd,
+            "ref_span": beauty_ref_span,
+            "ref_center": beauty_ref_center,
+        },
+        "reco": {
+            "model": reco_model,
+            "mu": reco_mu,
+            "sd": reco_sd,
+            "feat_cols": reco_feat_cols,
+            "label_cols": reco_label_cols,
+        },
+    }
+
+
+@lru_cache(maxsize=1)
+def _mp_face_mesh():
+    return mp.solutions.face_mesh.FaceMesh(
+        static_image_mode=True,
+        max_num_faces=2,
+        refine_landmarks=False,
+        min_detection_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
+
+
+def _decode_image(image_bytes: bytes) -> np.ndarray:
+    data = np.frombuffer(image_bytes, dtype=np.uint8)
+    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if img is None:
+        raise AnalyzeError(code="CORRUPT_FILE", http_status=400, details="Could not decode image.")
+    return img
+
+
+def _extract_landmarks_468(img_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    h, w = img_bgr.shape[:2]
+    rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    results = _mp_face_mesh().process(rgb)
+
+    faces = results.multi_face_landmarks or []
+    if len(faces) == 0:
+        raise AnalyzeError(code="NO_FACE_DETECTED", http_status=400)
+    if len(faces) > 1:
+        raise AnalyzeError(code="MULTIPLE_FACES_DETECTED", http_status=400)
+
+    lm = faces[0].landmark
+    if len(lm) < 100:
+        raise AnalyzeError(code="FACE_TOO_ANGLED_OR_SMALL", http_status=400)
+
+    # normalized [0..1] and pixel coords
+    norm = np.array([[p.x, p.y, getattr(p, "z", 0.0)] for p in lm], dtype=np.float32)  # (468,3)
+    px = np.empty((len(lm), 2), dtype=np.float32)
+    px[:, 0] = norm[:, 0] * float(w)
+    px[:, 1] = norm[:, 1] * float(h)
+    return norm, px
+
+
+# SCUT-FBP5500 / beauty checkpoint training canvas (square).
+_BEAUTY_CANVAS_SIZE = 350.0
+
+
+def _canonicalize_beauty_68(
+    pts68: np.ndarray,
+    ref_span: float,
+    ref_center: np.ndarray,
+) -> np.ndarray:
+    """Map 68 points into the face frame implied by beauty checkpoint mu."""
+    mn = pts68.min(axis=0)
+    mx = pts68.max(axis=0)
+    center = (mn + mx) / 2.0
+    span = float(max(float((mx - mn).max()), 1e-6))
+    return (pts68 - center) * (ref_span / span) + ref_center
+
+
+def _beauty_features_from_68(
+    norm468: np.ndarray,
+    ref_span: float,
+    ref_center: np.ndarray,
+) -> np.ndarray:
+    """Build 136-d beauty features from normalized landmarks (resolution-invariant)."""
+    # Ignore upload W×H: treat coords as if on the square training canvas, then
+    # scale/translate the face bbox to match checkpoint mu span/center.
+    pts = norm468[MP_468_TO_68, :2].astype(np.float32) * _BEAUTY_CANVAS_SIZE
+    pts = _canonicalize_beauty_68(pts, ref_span, ref_center)
+    return pts.reshape(1, -1).astype(np.float32)  # (1,136)
+
+
+def _z_to_score(z: float) -> float:
+    # Convert a z-like value into a 0..100 "goodness" without fixed ideals.
+    # z=0 => 100, |z| grows => decreases smoothly.
+    return float(max(0.0, min(100.0, 100.0 * math.exp(-abs(z)))))
+
+
+def analyze_image_bytes(image_bytes: bytes) -> Dict[str, Any]:
+    models = _load_models()
+    img = _decode_image(image_bytes)
+    h, w = img.shape[:2]
+
+    norm468, _px468 = _extract_landmarks_468(img)
+
+    # Pose gate (feature contract v1) before any scoring.
+    try:
+        pose = estimate_pose(norm468)
+        assert_frontal(pose)
+    except GeometryError as e:
+        raise AnalyzeError(code=e.code, http_status=400, details=e.details) from e
+
+    # Beauty score (canonicalized landmarks; independent of upload resolution).
+    beauty_x = _beauty_features_from_68(
+        norm468,
+        models["beauty"]["ref_span"],
+        models["beauty"]["ref_center"],
+    )  # (1,136)
+    beauty_mu = models["beauty"]["mu"]
+    beauty_sd = models["beauty"]["sd"]
+    beauty_xn = (beauty_x - beauty_mu) / (beauty_sd + 1e-6)
+    with torch.no_grad():
+        beauty_raw = float(models["beauty"]["model"](torch.from_numpy(beauty_xn)).reshape(-1)[0].item())
+
+    # Geometry features for recommendation model (shared contract module).
+    try:
+        feats = extract_geometry_features(norm468)
+    except GeometryError as e:
+        raise AnalyzeError(code=e.code, http_status=400, details=e.details) from e
+    feat_cols: List[str] = models["reco"]["feat_cols"]
+    x = np.array([[float(feats[c]) for c in feat_cols]], dtype=np.float32)  # (1,24)
+    mu = models["reco"]["mu"]
+    sd = models["reco"]["sd"]
+    xn = (x - mu) / (sd + 1e-6)
+
+    with torch.no_grad():
+        logits = models["reco"]["model"](torch.from_numpy(xn)).cpu().numpy().reshape(-1)
+
+    label_cols: List[str] = models["reco"]["label_cols"]
+    if logits.shape[0] % len(label_cols) != 0:
+        raise AnalyzeError(
+            code="UNKNOWN_ERROR",
+            http_status=500,
+            details=f"Reco output dim {logits.shape[0]} not compatible with {len(label_cols)} labels.",
+        )
+
+    classes_per = logits.shape[0] // len(label_cols)
+    scores = logits.reshape(len(label_cols), classes_per)
+    probs = np.exp(scores - scores.max(axis=1, keepdims=True))
+    probs = probs / probs.sum(axis=1, keepdims=True)
+
+    class_names = ["low", "ok", "high"] if classes_per == 3 else [f"class_{i}" for i in range(classes_per)]
+
+    reco_items = []
+    recommendations = []
+    for i, name in enumerate(label_cols):
+        ci = int(np.argmax(probs[i]))
+        conf = float(probs[i][ci])
+        cls = class_names[ci]
+        reco_items.append({"label": name, "class": cls, "confidence": round(conf, 4)})
+        if cls != "ok":
+            recommendations.append(f"{name}: {cls}")
+
+    # Simple UI-friendly metrics derived from standardized inputs (no fixed “ideal values”).
+    z = (x - mu) / (sd + 1e-6)
+    symmetry_metric = _z_to_score(float(z[0][feat_cols.index("symmetry_error")]))
+    proportions_metric = _z_to_score(float(z[0][feat_cols.index("face_aspect_ratio")]))
+    balance_metric = float(np.mean([_z_to_score(float(v)) for v in z.reshape(-1)]))
+
+    # Return 468 landmarks normalized for frontend overlay/3D.
+    landmarks = [{"x": float(pt[0]), "y": float(pt[1]), "z": float(pt[2])} for pt in norm468]
+
+    # Catalog suggestions from ranker when checkpoint is present (Phase 10).
+    # One-hots come from percentile cutoffs inside predict_suggestions — not Reco classes.
+    try:
+        suggestions = predict_suggestions(feats, top_k=4)
+    except Exception as e:  # noqa: BLE001 — never break analyze if ranker fails
+        suggestions = []
+        suggestion_note = f"Suggestion ranker skipped: {e}"
+    else:
+        suggestion_note = (
+            f"Suggestions: ranker top-{len(suggestions)} (percentile one-hots)"
+            if suggestions
+            else "Suggestions: ranker checkpoint missing (reco strings only)"
+        )
+
+    notes = [
+        "Backend inference: MediaPipe FaceMesh (468) -> beauty model -> recommendation model.",
+        f"Image size: {w}x{h}",
+        f"Feature contract: {FEATURE_CONTRACT_VERSION}",
+        f"Pose: yaw={pose['yaw_deg']:.1f}, pitch={pose['pitch_deg']:.1f}",
+        suggestion_note,
+    ]
+
+    return {
+        "score": float(np.clip(beauty_raw, 0.0, 100.0)),
+        "score_raw": beauty_raw,
+        "metrics": {
+            "symmetry": round(symmetry_metric),
+            "proportions": round(proportions_metric),
+            "balance": round(balance_metric),
+        },
+        "landmarks": landmarks,
+        "overlayTypeHints": {"points": True, "outline": True, "mesh": False},
+        "ratios": [{"name": k, "value": float(feats[k]), "idealRange": ""} for k in feat_cols],
+        "recommendations": recommendations,
+        "recommendation_items": reco_items,
+        "suggestions": suggestions,
+        "notes": notes,
+    }
+
