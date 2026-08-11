@@ -1,3 +1,5 @@
+"""HTTP edge for GlowMark analyze: Flask routes that validate uploads and call inference."""
+
 import os
 from typing import Any, Dict
 
@@ -9,15 +11,18 @@ from inference import analyze_image_bytes, AnalyzeError
 
 
 def create_app() -> Flask:
+    """Factory: wire CORS + routes; returns the Flask app."""
     app = Flask(__name__)
     CORS(app)
 
     @app.get("/health")
     def health():
+        """Liveness probe for ops / load balancers."""
         return jsonify({"ok": True})
 
     @app.post("/analyze")
     def analyze():
+        """Validate image upload (type/size) → analyze_image_bytes → map errors to JSON/HTTP."""
         if "image" not in request.files:
             return jsonify({"error": "INVALID_FILE_TYPE"}), 400
 
@@ -49,8 +54,7 @@ def create_app() -> Flask:
 
 
 if __name__ == "__main__":
-    # Default to localhost:5001 to avoid colliding with Next.js (3000)
+    # Dev server: PORT env or 5001 (avoids colliding with Next.js on 3000).
     port = int(os.environ.get("PORT", "5001"))
     app = create_app()
     app.run(host="0.0.0.0", port=port, debug=True)
-

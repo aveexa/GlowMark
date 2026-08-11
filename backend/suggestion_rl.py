@@ -1,4 +1,8 @@
-"""Offline REINFORCE helpers for suggestion ranking (contract v1)."""
+"""Offline REINFORCE helpers for suggestion ranking (contract v1).
+
+Metrics, sampling, and policy-gradient loss used when training the suggestion
+ranker with listwise RL — not imported on the /analyze serve path.
+"""
 
 from __future__ import annotations
 
@@ -16,7 +20,7 @@ def gold_relevance(
     vocab: Sequence[str],
     gains: Sequence[float] = RELEVANCE_GAINS,
 ) -> torch.Tensor:
-    """Graded relevance vector shape (K,) from gold priority order."""
+    """Build graded relevance vector shape (K,) from gold priority order."""
     index = {s: i for i, s in enumerate(vocab)}
     rel = torch.zeros(len(vocab), dtype=torch.float32)
     for rank, sid in enumerate(priority_ids):
@@ -32,7 +36,7 @@ def ndcg_at_k(
     relevance: torch.Tensor,
     k: int = TOP_K,
 ) -> float:
-    """NDCG@k for one predicted index list vs relevance vector."""
+    """NDCG@k for one predicted index list vs a graded relevance vector."""
     k = min(k, len(pred_ids))
     if k <= 0:
         return 0.0
@@ -58,7 +62,7 @@ def map_at_k(
     relevant_set: set[int],
     k: int = TOP_K,
 ) -> float:
-    """Average precision @k (binary relevance)."""
+    """Average precision @k under binary relevance (MAP component for one query)."""
     if not relevant_set:
         return 0.0
     k = min(k, len(pred_ids))
@@ -75,7 +79,7 @@ def map_at_k(
 
 
 def greedy_top_k_indices(logits: torch.Tensor, k: int = TOP_K) -> torch.Tensor:
-    """Greedy top-k indices; logits (B, K) → LongTensor (B, k)."""
+    """Deterministic top-k indices; logits (B, K) → LongTensor (B, k)."""
     k = min(k, logits.size(-1))
     _, indices = torch.topk(logits, k=k, dim=-1)
     return indices
@@ -85,7 +89,7 @@ def plackett_luce_sample(
     logits: torch.Tensor,
     k: int = TOP_K,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Sequential softmax sample without replacement.
+    """Sequential softmax sample without replacement (Plackett–Luce list policy).
 
     Returns:
         indices: (B, k) long
@@ -157,7 +161,7 @@ def batch_ndcg_rewards(
     relevance: torch.Tensor,
     k: int = TOP_K,
 ) -> torch.Tensor:
-    """Compute NDCG@k reward per row. pred (B,k), relevance (B,K) → (B,)."""
+    """Compute NDCG@k reward per row for RL. pred (B,k), relevance (B,K) → (B,)."""
     rewards = []
     for i in range(pred_indices.size(0)):
         rewards.append(ndcg_at_k(pred_indices[i].tolist(), relevance[i], k=k))
@@ -170,7 +174,7 @@ def eval_ndcg_map(
     relevance: torch.Tensor,
     k: int = TOP_K,
 ) -> tuple[float, float]:
-    """Greedy top-k mean NDCG@k and MAP@k over a batch/set."""
+    """Greedy top-k mean NDCG@k and MAP@k over a batch/set (offline eval)."""
     top = greedy_top_k_indices(logits, k=k)
     ndcgs: list[float] = []
     maps: list[float] = []

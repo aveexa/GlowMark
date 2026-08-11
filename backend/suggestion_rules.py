@@ -1,4 +1,8 @@
-"""Shared catalog rules mapper for Dataset C (rules_v1) and labeling packets."""
+"""Shared catalog rules mapper for Dataset C (rules_v1) and labeling packets.
+
+Maps geometry y_* classes to ranked suggestion_ids using the active catalog.
+Used for offline labeling / rules baselines; serve path uses the ranker instead.
+"""
 
 from __future__ import annotations
 
@@ -30,7 +34,7 @@ def load_catalog(path: Path | str) -> dict[str, dict[str, str]]:
 
 
 def trigger_index(catalog: Mapping[str, Mapping[str, str]]) -> dict[tuple[str, str], list[str]]:
-    """(feature, trigger_class) → suggestion_ids (stable catalog order)."""
+    """Index catalog as (feature, trigger_class) → suggestion_ids (stable catalog order)."""
     index: dict[tuple[str, str], list[str]] = {}
     for sid, row in catalog.items():
         key = (row["feature"].strip(), row["trigger_class"].strip())
@@ -45,9 +49,10 @@ def map_candidates(
     *,
     top_k: int | None = DEFAULT_TOP_K,
 ) -> list[str]:
-    """Map geometry y_* classes → ranked suggestion_ids.
+    """Map geometry y_* classes → ranked suggestion_ids (severity + insertion order).
 
     ``top_k=None`` returns the full ranked candidate list (for labeling packets).
+    Falls back to FALLBACK_IDS when no triggers fire.
     """
     if index is None:
         index = trigger_index(catalog)
@@ -56,6 +61,7 @@ def map_candidates(
     seen: set[str] = set()
 
     def add(sid: str) -> None:
+        """Deduped append into the candidate list (catalog membership required)."""
         if sid in catalog and sid not in seen:
             ordered.append(sid)
             seen.add(sid)

@@ -16,6 +16,7 @@ from typing import Tuple
 
 
 def _read_calibration() -> Tuple[float, float]:
+    """Helper: read SCALE/BIAS from env with safe defaults on bad values."""
     try:
         scale = float(os.environ.get("BEAUTY_SCORE_SCALE", "1.2"))
     except ValueError:
@@ -28,16 +29,17 @@ def _read_calibration() -> Tuple[float, float]:
 
 
 def calibration_params() -> Tuple[float, float]:
-    """Return (scale, bias) currently in effect."""
+    """Expose the current (scale, bias) pair in effect."""
     return _read_calibration()
 
 
 def calibrate_beauty_score(raw: float) -> float:
-    """Map uncalibrated MLP output to display score in [0, 100]."""
+    """Map uncalibrated MLP output to display score in [0, 100] (affine; no retrain)."""
     scale, bias = _read_calibration()
     return float(max(0.0, min(100.0, scale * float(raw) + bias)))
 
 
 def calibration_note() -> str:
+    """Human-readable calibration summary for API ``notes``."""
     scale, bias = _read_calibration()
     return f"Beauty score calibrate: scale={scale} bias={bias}"

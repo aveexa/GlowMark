@@ -1,4 +1,8 @@
-"""UI-only metric helpers derived from reco z-scores (not model inputs)."""
+"""UI-only metric helpers derived from reco z-scores (not model inputs).
+
+Produces symmetry / proportions / balance gauges for the frontend; never feeds
+beauty, reco, or suggestion models.
+"""
 
 from __future__ import annotations
 
@@ -22,7 +26,7 @@ PROPORTION_FEAT_NAMES: tuple[str, ...] = (
 
 
 def z_to_score_soft(z: float) -> float:
-    """Map a z-like value to a 5..100 display score."""
+    """Map a z-like value to a 5..100 display score via soft |z| decay."""
     raw = 100.0 * math.exp(-_SOFT_SCALE * abs(float(z)))
     return float(max(_SOFT_FLOOR, min(100.0, raw)))
 
@@ -31,7 +35,7 @@ def ui_metrics_from_z(
     z_row: np.ndarray,
     feat_cols: Sequence[str],
 ) -> dict:
-    """Build symmetry / proportions / balance display metrics from a (1,F) or (F,) z vector."""
+    """Derive symmetry / proportions / balance display metrics from a (1,F) or (F,) z vector."""
     z = np.asarray(z_row, dtype=np.float64).reshape(-1)
     col_index = {name: i for i, name in enumerate(feat_cols)}
 

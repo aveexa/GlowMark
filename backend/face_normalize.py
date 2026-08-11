@@ -21,7 +21,7 @@ DEFAULT_OUTPUT_SIZE = 512
 
 @dataclass(frozen=True)
 class FaceCropTransform:
-    """Maps crop-normalized XY → original-image-normalized XY.
+    """Hold crop→original mapping so UI overlays can be drawn on the upload image.
 
     Crop pixels (x_c, y_c) in the resized square relate to the padded crop
     before resize, which sits on a virtual canvas that may extend outside the
@@ -38,7 +38,7 @@ class FaceCropTransform:
     output_size: int
 
     def crop_norm_to_orig_norm(self, nx: float, ny: float) -> Tuple[float, float]:
-        """Convert landmark (x,y) in [0,1] of square crop → [0,1] of original image."""
+        """Map one landmark from square-crop [0,1] → original-image [0,1]."""
         # Position in the pre-resize square (original pixel units).
         px = self.crop_x0 + float(nx) * self.crop_side
         py = self.crop_y0 + float(ny) * self.crop_side
@@ -47,7 +47,7 @@ class FaceCropTransform:
         return ox, oy
 
     def remap_landmarks(self, norm468: np.ndarray) -> np.ndarray:
-        """Remap (N,2+) crop-normalized landmarks to original-normalized coords."""
+        """Batch-remap crop-normalized landmarks to original-normalized coords for UI overlay."""
         out = np.array(norm468, dtype=np.float32, copy=True)
         for i in range(out.shape[0]):
             ox, oy = self.crop_norm_to_orig_norm(float(out[i, 0]), float(out[i, 1]))
@@ -57,7 +57,7 @@ class FaceCropTransform:
 
 
 def _bbox_from_landmarks(norm468: np.ndarray, w: int, h: int) -> Optional[Tuple[float, float, float, float]]:
-    """Return (min_x, min_y, max_x, max_y) in original pixels, or None if degenerate."""
+    """Helper: coarse face bbox (min_x, min_y, max_x, max_y) in original pixels, or None if degenerate."""
     if norm468.ndim != 2 or norm468.shape[0] < 155:
         return None
     xs = []
@@ -83,7 +83,7 @@ def square_face_crop(
 ) -> Optional[Tuple[np.ndarray, FaceCropTransform]]:
     """Build a square face-centered crop resized to ``output_size``.
 
-    Returns ``(square_bgr, transform)`` or ``None`` on failure (caller fail-softs).
+    Returns ``(square_bgr, transform)`` or ``None`` on failure (caller fail-softs to original).
     """
     if img_bgr is None or img_bgr.size == 0:
         return None

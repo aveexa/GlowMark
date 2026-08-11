@@ -1,3 +1,16 @@
+"""Analyze orchestrator: image bytes → beauty score, reco labels, UI metrics, suggestions.
+
+Pipeline stages (see analyze_image_bytes):
+  1. Decode image
+  2. MediaPipe FaceMesh (pass 1) + optional square face normalize (pass 2 remesh)
+  3. Pose gate (feature contract v1)
+  4. Beauty MLP (canonicalized 68 landmarks) + display calibration
+  5. Geometry features → reco MLP (low/ok/high per feature)
+  6. UI metrics from reco z-scores (display only)
+  7. Suggestion ranker (percentile one-hots; fail-soft)
+  8. Assemble JSON payload for /analyze
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -28,6 +41,8 @@ _MODELS_DIR = Path(__file__).resolve().parent / "models"
 
 @dataclass(frozen=True)
 class AnalyzeError(Exception):
+    """Structured API error: machine code, HTTP status, optional human details."""
+
     code: str
     http_status: int = 400
     details: str | None = None
@@ -106,9 +121,18 @@ MP_468_TO_68: List[int] = [
     87,
 ]
 
+# 17-21  right brow          22-26  left brow
+#        36-41 right eye            42-47 left eye
+#                 27-30 nose bridge
+#                 31-35 nose base
+#        48-59 outer mouth
+#        60-67 inner mouth
+# 0 -------------------- 8 -------------------- 16
+#        jaw (ear → chin → ear)
+
 
 def _mlp_beauty(in_dim: int) -> nn.Module:
-    # Matches state dict keys: 0.weight, 3.weight, 6.weight ...
+    """Helper: beauty MLP topology matching checkpoint keys (0.weight, 3.weight, 6.weight...)."""
     return nn.Sequential(
         nn.Linear(in_dim, 256),
         nn.ReLU(),
@@ -121,7 +145,7 @@ def _mlp_beauty(in_dim: int) -> nn.Module:
 
 
 def _mlp_reco(in_dim: int, out_dim: int) -> nn.Module:
-    # Matches state dict keys: 0.weight, 2.weight, 4.weight ...
+    """Helper: reco MLP topology matching checkpoint keys (0.weight, 2.weight, 4.weight...)."""
     return nn.Sequential(
         nn.Linear(in_dim, 256),
         nn.ReLU(),
@@ -133,6 +157,7 @@ def _mlp_reco(in_dim: int, out_dim: int) -> nn.Module:
 
 @lru_cache(maxsize=1)
 def _load_models():
+    """Helper: lazy-load beauty + reco checkpoints with μ/σ (cached once per process)."""
     beauty_ckpt = torch.load(
         _MODELS_DIR / "beauty_landmarks_best.pt",
         map_location="cpu",
@@ -187,6 +212,7 @@ def _load_models():
 
 @lru_cache(maxsize=1)
 def _mp_face_mesh():
+    """Helper: cached MediaPipe FaceMesh instance for static single-image detection."""
     return mp.solutions.face_mesh.FaceMesh(
         static_image_mode=True,
         max_num_faces=2,
@@ -197,6 +223,7 @@ def _mp_face_mesh():
 
 
 def _decode_image(image_bytes: bytes) -> np.ndarray:
+    """Helper: decode upload bytes to BGR; raise AnalyzeError on corrupt files."""
     data = np.frombuffer(image_bytes, dtype=np.uint8)
     img = cv2.imdecode(data, cv2.IMREAD_COLOR)
     if img is None:
@@ -205,6 +232,7 @@ def _decode_image(image_bytes: bytes) -> np.ndarray:
 
 
 def _extract_landmarks_468(img_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Helper: detect exactly one face → (normalized 468×3, pixel 468×2) landmarks."""
     h, w = img_bgr.shape[:2]
     rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
     results = _mp_face_mesh().process(rgb)
@@ -236,7 +264,7 @@ def _canonicalize_beauty_68(
     ref_span: float,
     ref_center: np.ndarray,
 ) -> np.ndarray:
-    """Map 68 points into the face frame implied by beauty checkpoint mu."""
+    """Align 68 points into the face frame implied by beauty checkpoint mu (span/center)."""
     mn = pts68.min(axis=0)
     mx = pts68.max(axis=0)
     center = (mn + mx) / 2.0
@@ -258,6 +286,11 @@ def _beauty_features_from_68(
 
 
 def analyze_image_bytes(image_bytes: bytes) -> Dict[str, Any]:
+    """Run the full analyze pipeline and return the /analyze JSON payload.
+
+    Stages: decode → normalize (fail-soft) → pose gate → beauty + calibrate →
+    geometry/reco → UI metrics → suggestions (fail-soft) → response dict.
+    """
     models = _load_models()
     img = _decode_image(image_bytes)
     h, w = img.shape[:2]
@@ -394,4 +427,3 @@ def analyze_image_bytes(image_bytes: bytes) -> Dict[str, Any]:
         "suggestions": suggestions,
         "notes": notes,
     }
-

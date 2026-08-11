@@ -1,4 +1,8 @@
-"""Serve path: geometry feats + y_* → suggestion ranker → catalog text."""
+"""Serve path: geometry feats + y_* → suggestion ranker → catalog text.
+
+Called from inference.analyze_image_bytes. Class one-hots default to percentile
+p20/p80 thresholds — not Reco MLP argmax. Returns [] if no checkpoint is present.
+"""
 
 from __future__ import annotations
 
@@ -29,7 +33,7 @@ DEFAULT_CATALOG = REPO_ROOT / "data" / "catalogs" / "suggestions.csv"
 
 
 def resolve_ranker_checkpoint(ckpt_path: Path | str | None = None) -> Path | None:
-    """Return first existing ranker checkpoint, or None."""
+    """Pick the first existing ranker .pt (explicit path, else prod then fallbacks)."""
     if ckpt_path is not None:
         p = Path(ckpt_path)
         return p if p.is_file() else None
@@ -40,6 +44,7 @@ def resolve_ranker_checkpoint(ckpt_path: Path | str | None = None) -> Path | Non
 
 
 def load_threshold_rules(path: Path | str = DEFAULT_RULES) -> Dict[str, tuple[float, float]]:
+    """Load per-feature (p20 low, p80 high) thresholds used to derive y_* classes."""
     path = Path(path)
     if not path.is_file():
         return {}
@@ -55,6 +60,7 @@ def classes_from_thresholds(
     feats: Mapping[str, float],
     rules: Mapping[str, tuple[float, float]],
 ) -> Dict[str, str]:
+    """Map continuous feats → low/ok/high via percentile thresholds (not Reco MLP)."""
     out: Dict[str, str] = {}
     for feat in FEATURE_COLS:
         val = float(feats[feat])
@@ -77,6 +83,7 @@ def _load_ranker_bundle(
     catalog_path: str,
     rules_path: str,
 ) -> Dict[str, Any] | None:
+    """Helper: cached bundle of ranker model + catalog + threshold rules."""
     ckpt = Path(ckpt_path)
     if not ckpt.is_file():
         return None

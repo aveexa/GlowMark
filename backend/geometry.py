@@ -1,4 +1,8 @@
-"""Feature contract v1 — pose gate + 24 locked geometry features from MediaPipe 468."""
+"""Feature contract v1 — pose gate + 24 locked geometry features from MediaPipe 468.
+
+Shared by serve (inference) and offline Dataset B/C pipelines. Changing FEATURE_COLS
+or formulas requires a new contract version.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +16,7 @@ POSE_YAW_MAX_DEG: float = 25.0
 POSE_PITCH_MAX_DEG: float = 25.0
 EXPECTED_NOSE_EYE_CHIN_FRAC: float = 0.37
 
+# Locked ordered feature names — order is part of the contract.
 FEATURE_COLS: tuple[str, ...] = (
     "symmetry_error",
     "face_aspect_ratio",
@@ -41,7 +46,7 @@ FEATURE_COLS: tuple[str, ...] = (
 
 
 class GeometryError(Exception):
-    """Raised when landmarks are degenerate or pose is out of the frontal band."""
+    """Domain error for degenerate landmarks or pose outside the frontal band."""
 
     def __init__(self, code: str, details: str | None = None):
         self.code = code
@@ -50,16 +55,19 @@ class GeometryError(Exception):
 
 
 def _dist(a: np.ndarray, b: np.ndarray) -> float:
+    """Helper: Euclidean distance between two landmark points."""
     return float(np.linalg.norm(a - b))
 
 
 def _angle_deg(a: np.ndarray, b: np.ndarray) -> float:
+    """Helper: signed 2D angle (degrees) of the segment a→b via atan2."""
     dx = float(b[0] - a[0])
     dy = float(b[1] - a[1])
     return float(math.degrees(math.atan2(dy, dx)))
 
 
 def _triangle_angle_deg(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    """Helper: interior angle at vertex p of triangle (p, a, b) in degrees."""
     v1 = a - p
     v2 = b - p
     n1 = np.linalg.norm(v1)
@@ -71,7 +79,7 @@ def _triangle_angle_deg(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
 
 
 def estimate_pose(norm468: np.ndarray) -> Dict[str, float]:
-    """Estimate yaw/pitch (degrees) from normalized MediaPipe landmarks."""
+    """Estimate yaw/pitch (degrees) from normalized MediaPipe landmarks (optional z blend)."""
     if norm468.ndim != 2 or norm468.shape[0] < 468:
         raise GeometryError("FACE_TOO_ANGLED_OR_SMALL", "Expected at least 468 landmarks.")
 
@@ -116,6 +124,7 @@ def assert_frontal(
     yaw_max: float = POSE_YAW_MAX_DEG,
     pitch_max: float = POSE_PITCH_MAX_DEG,
 ) -> None:
+    """Pose gate: raise GeometryError if yaw/pitch are outside the frontal band (±25° default)."""
     yaw = float(pose["yaw_deg"])
     pitch = float(pose["pitch_deg"])
     if abs(yaw) > yaw_max or abs(pitch) > pitch_max:
@@ -235,4 +244,5 @@ def extract_geometry_features(norm468: np.ndarray) -> Dict[str, float]:
 
 
 def features_to_vector(feats: MutableMapping[str, float]) -> np.ndarray:
+    """Ordered float32 vector matching FEATURE_COLS (contract order)."""
     return np.array([float(feats[c]) for c in FEATURE_COLS], dtype=np.float32)
