@@ -4,12 +4,13 @@ import { getFirestore, Firestore } from "firebase/firestore";
 
 // Your web app's Firebase configuration
 const firebaseConfig = {
-  apiKey: "AIzaSyBA69EHo4ZQQ6GQlynKGAiT9ph6jFBCfI4",
-  authDomain: "glow-mark.firebaseapp.com",
-  projectId: "glow-mark",
-  storageBucket: "glow-mark.firebasestorage.app",
-  messagingSenderId: "467570655955",
-  appId: "1:467570655955:web:3b43fd900f9d7f53a54a26"
+  apiKey: "AIzaSyAkwKIuyU8qGP4V4-Y4Ic2cCEX1nohtxss",
+  authDomain: "glowmark-ai.firebaseapp.com",
+  projectId: "glowmark-ai",
+  storageBucket: "glowmark-ai.firebasestorage.app",
+  messagingSenderId: "538448190596",
+  appId: "1:538448190596:web:71dbd37e86df156fc836d1",
+  measurementId: "G-M43TLFVSQS"
 };
 
 // Initialize Firebase

@@ -147,8 +147,9 @@ async function saveUserToFirestore(
 
     await setDoc(userRef, userData, { merge: true });
   } catch (error: any) {
+    // Soft-fail: Auth is the source of truth for sign-in; profile write
+    // must not fail Google/email authentication.
     console.error("Error saving user to Firestore:", error);
-    throw error;
   }
 }
 

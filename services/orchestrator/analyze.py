@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 from dataclasses import dataclass
 from functools import lru_cache
@@ -15,6 +14,7 @@ import mediapipe as mp
 import numpy as np
 import torch
 
+from face_normalize import DEFAULT_OUTPUT_SIZE, square_face_crop
 from gcs_utils import resolve_artifact
 from geometry import (
     FEATURE_CONTRACT_VERSION,
@@ -23,6 +23,8 @@ from geometry import (
     extract_geometry_features,
     GeometryError,
 )
+from score_calibrate import calibrate_beauty_score, calibration_note
+from ui_metrics import ui_metrics_from_z
 
 
 @dataclass(frozen=True)
@@ -126,10 +128,6 @@ def _beauty_features_from_68(
     pts = norm468[MP_468_TO_68, :2].astype(np.float32) * _BEAUTY_CANVAS_SIZE
     pts = _canonicalize_beauty_68(pts, ref_span, ref_center)
     return pts.reshape(1, -1).astype(np.float32)
-
-
-def _z_to_score(z: float) -> float:
-    return float(max(0.0, min(100.0, 100.0 * math.exp(-abs(z)))))
 
 
 @lru_cache(maxsize=1)
@@ -271,7 +269,25 @@ def analyze_image_bytes(image_bytes: bytes) -> Dict[str, Any]:
     img = _decode_image(image_bytes)
     h, w = img.shape[:2]
 
-    norm468, _px468 = _extract_landmarks_468(img)
+    # Pass 1: landmarks on original (bbox for fail-soft crop).
+    norm_orig, _px468 = _extract_landmarks_468(img)
+
+    normalize_note = "Face normalize: skipped (using original)"
+    transform = None
+    img_for_score = img
+    try:
+        cropped = square_face_crop(img, norm_orig, output_size=DEFAULT_OUTPUT_SIZE)
+        if cropped is not None:
+            square_bgr, transform = cropped
+            norm468, _ = _extract_landmarks_468(square_bgr)
+            img_for_score = square_bgr
+            normalize_note = f"Face normalize: square {DEFAULT_OUTPUT_SIZE}"
+        else:
+            norm468 = norm_orig
+    except Exception:  # noqa: BLE001 — never block analyze on normalize
+        norm468 = norm_orig
+        transform = None
+        normalize_note = "Face normalize: skipped (error, using original)"
 
     try:
         pose = estimate_pose(norm468)
@@ -312,16 +328,17 @@ def analyze_image_bytes(image_bytes: bytes) -> Dict[str, Any]:
         ) from e
 
     beauty_raw = float(beauty_out.get("score_raw", beauty_out.get("score", 0.0)))
-    score = float(beauty_out.get("score", np.clip(beauty_raw, 0.0, 100.0)))
+    score = calibrate_beauty_score(beauty_raw)
     recommendation_items = reco_out.get("recommendation_items") or []
     recommendations = reco_out.get("recommendations") or []
 
-    z = xn
-    symmetry_metric = _z_to_score(float(z[0][feat_cols.index("symmetry_error")]))
-    proportions_metric = _z_to_score(float(z[0][feat_cols.index("face_aspect_ratio")]))
-    balance_metric = float(np.mean([_z_to_score(float(v)) for v in z.reshape(-1)]))
+    ui = ui_metrics_from_z(xn, feat_cols)
 
-    landmarks = [{"x": float(pt[0]), "y": float(pt[1]), "z": float(pt[2])} for pt in norm468]
+    if transform is not None:
+        overlay_norm = transform.remap_landmarks(norm468)
+    else:
+        overlay_norm = norm468
+    landmarks = [{"x": float(pt[0]), "y": float(pt[1]), "z": float(pt[2])} for pt in overlay_norm]
 
     suggestions = call_suggestion({k: float(v) for k, v in feats.items()}, top_k=4)
     suggestion_note = (
@@ -330,9 +347,13 @@ def analyze_image_bytes(image_bytes: bytes) -> Dict[str, Any]:
         else "Suggestions: empty or suggestion API unavailable"
     )
 
+    sh, sw = img_for_score.shape[:2]
     notes = [
         "Orchestrator: MediaPipe FaceMesh (468) -> HTTP beauty/reco/suggestion APIs.",
         f"Image size: {w}x{h}",
+        f"Score frame: {sw}x{sh}",
+        normalize_note,
+        calibration_note(),
         f"Feature contract: {FEATURE_CONTRACT_VERSION}",
         f"Pose: yaw={pose['yaw_deg']:.1f}, pitch={pose['pitch_deg']:.1f}",
         suggestion_note,
@@ -342,9 +363,9 @@ def analyze_image_bytes(image_bytes: bytes) -> Dict[str, Any]:
         "score": score,
         "score_raw": beauty_raw,
         "metrics": {
-            "symmetry": round(symmetry_metric),
-            "proportions": round(proportions_metric),
-            "balance": round(balance_metric),
+            "symmetry": round(ui["symmetry"]),
+            "proportions": round(ui["proportions"]),
+            "balance": round(ui["balance"]),
         },
         "landmarks": landmarks,
         "overlayTypeHints": {"points": True, "outline": True, "mesh": False},

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -12,6 +11,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from face_normalize import DEFAULT_OUTPUT_SIZE, square_face_crop
 from geometry import (
     FEATURE_CONTRACT_VERSION,
     assert_frontal,
@@ -19,7 +19,9 @@ from geometry import (
     extract_geometry_features,
     GeometryError,
 )
+from score_calibrate import calibrate_beauty_score, calibration_note
 from suggestion_serve import predict_suggestions
+from ui_metrics import ui_metrics_from_z
 
 _MODELS_DIR = Path(__file__).resolve().parent / "models"
 
@@ -255,18 +257,31 @@ def _beauty_features_from_68(
     return pts.reshape(1, -1).astype(np.float32)  # (1,136)
 
 
-def _z_to_score(z: float) -> float:
-    # Convert a z-like value into a 0..100 "goodness" without fixed ideals.
-    # z=0 => 100, |z| grows => decreases smoothly.
-    return float(max(0.0, min(100.0, 100.0 * math.exp(-abs(z)))))
-
-
 def analyze_image_bytes(image_bytes: bytes) -> Dict[str, Any]:
     models = _load_models()
     img = _decode_image(image_bytes)
     h, w = img.shape[:2]
 
-    norm468, _px468 = _extract_landmarks_468(img)
+    # Pass 1: landmarks on original (also used for fail-soft crop bbox).
+    norm_orig, _px468 = _extract_landmarks_468(img)
+
+    normalize_note = "Face normalize: skipped (using original)"
+    transform = None
+    img_for_score = img
+    try:
+        cropped = square_face_crop(img, norm_orig, output_size=DEFAULT_OUTPUT_SIZE)
+        if cropped is not None:
+            square_bgr, transform = cropped
+            # Pass 2: remesh on square crop for isotropic, stable framing.
+            norm468, _ = _extract_landmarks_468(square_bgr)
+            img_for_score = square_bgr
+            normalize_note = f"Face normalize: square {DEFAULT_OUTPUT_SIZE}"
+        else:
+            norm468 = norm_orig
+    except Exception:  # noqa: BLE001 — never block analyze on normalize
+        norm468 = norm_orig
+        transform = None
+        normalize_note = "Face normalize: skipped (error, using original)"
 
     # Pose gate (feature contract v1) before any scoring.
     try:
@@ -326,14 +341,15 @@ def analyze_image_bytes(image_bytes: bytes) -> Dict[str, Any]:
         if cls != "ok":
             recommendations.append(f"{name}: {cls}")
 
-    # Simple UI-friendly metrics derived from standardized inputs (no fixed “ideal values”).
-    z = (x - mu) / (sd + 1e-6)
-    symmetry_metric = _z_to_score(float(z[0][feat_cols.index("symmetry_error")]))
-    proportions_metric = _z_to_score(float(z[0][feat_cols.index("face_aspect_ratio")]))
-    balance_metric = float(np.mean([_z_to_score(float(v)) for v in z.reshape(-1)]))
+    # UI metrics only (soft multi-feature); does not affect model inputs.
+    ui = ui_metrics_from_z(xn, feat_cols)
 
-    # Return 468 landmarks normalized for frontend overlay/3D.
-    landmarks = [{"x": float(pt[0]), "y": float(pt[1]), "z": float(pt[2])} for pt in norm468]
+    # Overlay landmarks in original-image normalized space.
+    if transform is not None:
+        overlay_norm = transform.remap_landmarks(norm468)
+    else:
+        overlay_norm = norm468
+    landmarks = [{"x": float(pt[0]), "y": float(pt[1]), "z": float(pt[2])} for pt in overlay_norm]
 
     # Catalog suggestions from ranker when checkpoint is present (Phase 10).
     # One-hots come from percentile cutoffs inside predict_suggestions — not Reco classes.
@@ -349,21 +365,26 @@ def analyze_image_bytes(image_bytes: bytes) -> Dict[str, Any]:
             else "Suggestions: ranker checkpoint missing (reco strings only)"
         )
 
+    sh, sw = img_for_score.shape[:2]
+    beauty_score = calibrate_beauty_score(beauty_raw)
     notes = [
         "Backend inference: MediaPipe FaceMesh (468) -> beauty model -> recommendation model.",
         f"Image size: {w}x{h}",
+        f"Score frame: {sw}x{sh}",
+        normalize_note,
+        calibration_note(),
         f"Feature contract: {FEATURE_CONTRACT_VERSION}",
         f"Pose: yaw={pose['yaw_deg']:.1f}, pitch={pose['pitch_deg']:.1f}",
         suggestion_note,
     ]
 
     return {
-        "score": float(np.clip(beauty_raw, 0.0, 100.0)),
+        "score": beauty_score,
         "score_raw": beauty_raw,
         "metrics": {
-            "symmetry": round(symmetry_metric),
-            "proportions": round(proportions_metric),
-            "balance": round(balance_metric),
+            "symmetry": round(ui["symmetry"]),
+            "proportions": round(ui["proportions"]),
+            "balance": round(ui["balance"]),
         },
         "landmarks": landmarks,
         "overlayTypeHints": {"points": True, "outline": True, "mesh": False},

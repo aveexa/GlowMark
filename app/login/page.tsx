@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label"
 import Link from "next/link"
 import { useSearchParams, useRouter } from "next/navigation"
 import { signUpWithEmail, signInWithEmail, signInWithGoogle, resetPassword } from "@/lib/firebase/auth"
+import { auth } from "@/lib/firebase/config"
 import { useToast } from "@/hooks/use-toast"
 import { useAuth } from "@/contexts/auth-context"
 
@@ -120,20 +121,34 @@ function LoginContent() {
             router.push("/dashboard")
         } catch (error: any) {
             console.error("Google sign-in error:", error)
-            let errorMessage = "Failed to sign in with Google. Please try again."
-            
-            if (error.code === "auth/popup-closed-by-user") {
-                errorMessage = "Sign-in popup was closed."
-            } else if (error.code === "auth/popup-blocked") {
-                errorMessage = "Popup was blocked. Please allow popups for this site."
+
+            // If Auth already established a session, treat as success (safety net).
+            if (auth.currentUser) {
+                toast({
+                    title: "Success!",
+                    description: "Signed in with Google.",
+                })
+                router.push("/dashboard")
+                return
             }
-            
-            setError(errorMessage)
-            toast({
-                title: "Google sign-in failed",
-                description: errorMessage,
-                variant: "destructive",
-            })
+
+            // Only surface real Firebase Auth failures as Google sign-in errors.
+            if (typeof error?.code === "string" && error.code.startsWith("auth/")) {
+                let errorMessage = "Failed to sign in with Google. Please try again."
+
+                if (error.code === "auth/popup-closed-by-user") {
+                    errorMessage = "Sign-in popup was closed."
+                } else if (error.code === "auth/popup-blocked") {
+                    errorMessage = "Popup was blocked. Please allow popups for this site."
+                }
+
+                setError(errorMessage)
+                toast({
+                    title: "Google sign-in failed",
+                    description: errorMessage,
+                    variant: "destructive",
+                })
+            }
         } finally {
             setLoading(false)
         }

@@ -47,6 +47,13 @@ function getContainedImageRect(img: HTMLImageElement): ContainedImageRect | null
   }
 }
 
+/** MediaPipe Face Mesh FACE_OVAL ring (ordered, closes to first). */
+const FACE_OVAL_INDICES = [
+  10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378,
+  400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21,
+  54, 103, 67, 109,
+] as const
+
 export function ResultsDashboard({
   result,
   onAnalyzeAnother,
@@ -104,12 +111,9 @@ export function ResultsDashboard({
         ctx.lineWidth = 2
         ctx.beginPath()
 
-        // Simple face outline - connect key points
-        const keyPoints = [
-          0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-        ].filter((i) => i < result.landmarks.length)
+        const keyPoints = FACE_OVAL_INDICES.filter((i) => i < result.landmarks.length)
 
-        if (keyPoints.length > 0) {
+        if (keyPoints.length > 1) {
           const first = result.landmarks[keyPoints[0]]
           const start = toCanvas(first.x, first.y)
           ctx.moveTo(start.x, start.y)
@@ -119,7 +123,7 @@ export function ResultsDashboard({
             const p = toCanvas(point.x, point.y)
             ctx.lineTo(p.x, p.y)
           }
-          // don't closepath to keep it a jawline
+          ctx.closePath()
           ctx.stroke()
         }
       }
